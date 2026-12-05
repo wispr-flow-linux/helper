@@ -152,6 +152,26 @@ const STATUS_POSITION_TOLERANCE = 2;
 // itself is sized by the app (linux-status-compact.sh patch).
 const STATUS_DOCK_GAP = 2;
 
+// Skip placement while a KVM switch removes or rebuilds the monitors.
+// The native assertion in get_work_area_current_monitor() aborts GNOME Shell;
+// JavaScript try/catch cannot catch it.
+function safeWindowMonitor(win) {
+    if (win.is_destroyed?.())
+        return null;
+    const monitor = win.get_monitor();
+    const count = global.display.get_n_monitors();
+    if (!Number.isInteger(monitor) || monitor < 0 || monitor >= count ||
+        !Main.layoutManager.monitors[monitor])
+        return null;
+    const workspace = win.get_workspace();
+    if (!workspace)
+        return null;
+    const area = workspace.get_work_area_for_monitor(monitor);
+    if (!area || area.width <= 0 || area.height <= 0)
+        return null;
+    return {monitor, area};
+}
+
 // Height of the (Ubuntu/dash-to-dock) dock along the bottom edge of monitor
 // `monitor` as drawn by GNOME Shell, 0 if no dock is there (none at all, or
 // on another side, as Ubuntu's default left dock is, or on another monitor).
@@ -476,7 +496,10 @@ export default class WindowBridgeExtension extends Extension {
                 this._statusWired.add(win);
                 const pin = () => {
                     try {
-                        const a = win.get_work_area_current_monitor();
+                        const placement = safeWindowMonitor(win);
+                        if (!placement)
+                            return;
+                        const {area: a} = placement;
                         const r = win.get_frame_rect();
                         if (r.x !== a.x || r.y !== a.y)
                             win.move_frame(true, a.x, a.y);
@@ -543,11 +566,13 @@ export default class WindowBridgeExtension extends Extension {
         try {
             if (win.is_destroyed?.())
                 return;
-            const area = win.get_work_area_current_monitor();
+            const placement = safeWindowMonitor(win);
+            if (!placement)
+                return;
+            const {monitor, area} = placement;
             const rect = win.get_frame_rect();
             const {width, height} = rect;
             const x = Math.round(area.x + (area.width - width) / 2);
-            const monitor = win.get_monitor();
             const mon = global.display.get_monitor_geometry(monitor);
             // A fixed dock is outside the work area already; an autohiding
             // one is not, so keep clear of its box as well.

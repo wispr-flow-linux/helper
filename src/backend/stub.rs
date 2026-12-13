@@ -8,7 +8,7 @@ use super::{ActiveApp, Backend, Result, RunningApp, Selection};
 pub struct StubBackend;
 
 impl Backend for StubBackend {
-    fn paste_text(&mut self, _text: &str, _html: Option<&str>) -> Result<()> {
+    fn paste_text(&mut self, _text: &str, _html: Option<&str>) -> Result<super::PasteReceipt> {
         Err("no backend available (stub)".into())
     }
     fn simulate_key_press(&mut self, _keycode_vk: u32, _flags: &[String]) -> Result<()> {

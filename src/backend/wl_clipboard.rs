@@ -40,29 +40,35 @@ pub type Offer = (String, Vec<u8>);
 struct State {
     offers: Vec<Offer>,
     cancelled: bool,
+    reads: mpsc::SyncSender<()>,
 }
 
 /// Set the clipboard to `offers` (each a `(mime, bytes)`), owning the selection
 /// in-process. Blocks only until the selection is registered with the
 /// compositor; serving continues on a background thread.
-pub fn set_clipboard(offers: Vec<Offer>) -> Result<()> {
+pub fn set_clipboard(offers: Vec<Offer>) -> Result<mpsc::Receiver<()>> {
     if offers.is_empty() {
         return Err("no clipboard offers".into());
     }
     let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
+    let (reads, receipt) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
-        if let Err(e) = setup_and_serve(offers, &ready_tx) {
+        if let Err(e) = setup_and_serve(offers, &ready_tx, reads) {
             // If we failed before signalling ready, report it; if after, log it.
             let _ = ready_tx.send(Err(e));
         }
     });
     match ready_rx.recv_timeout(Duration::from_secs(2)) {
-        Ok(r) => r,
+        Ok(r) => r.map(|_| receipt),
         Err(_) => Err("clipboard set timed out".into()),
     }
 }
 
-fn setup_and_serve(offers: Vec<Offer>, ready_tx: &mpsc::Sender<Result<()>>) -> Result<()> {
+fn setup_and_serve(
+    offers: Vec<Offer>,
+    ready_tx: &mpsc::Sender<Result<()>>,
+    reads: mpsc::SyncSender<()>,
+) -> Result<()> {
     let conn = Connection::connect_to_env().map_err(|e| format!("wl connect: {e}"))?;
     let (globals, mut queue) =
         registry_queue_init::<State>(&conn).map_err(|e| format!("registry init: {e}"))?;
@@ -85,6 +91,7 @@ fn setup_and_serve(offers: Vec<Offer>, ready_tx: &mpsc::Sender<Result<()>>) -> R
     let mut state = State {
         offers,
         cancelled: false,
+        reads,
     };
     // Ensure the compositor has processed set_selection before we report ready
     // (so a Ctrl+V immediately after returns the new content).
@@ -125,6 +132,8 @@ impl Dispatch<ExtDataControlSourceV1, ()> for State {
                 if let Some(data) = payload {
                     if let Err(e) = file.write_all(&data) {
                         log::debug!("clipboard send write failed: {e}");
+                    } else {
+                        let _ = state.reads.try_send(());
                     }
                 }
             }

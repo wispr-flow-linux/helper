@@ -235,7 +235,7 @@ impl X11Backend {
 }
 
 impl Backend for X11Backend {
-    fn paste_text(&mut self, text: &str, _html: Option<&str>) -> Result<()> {
+    fn paste_text(&mut self, text: &str, _html: Option<&str>) -> Result<super::PasteReceipt> {
         // Clipboard-based paste (matches the Windows helper): set clipboard, synth Ctrl+V.
         // TODO: save & restore the user's prior clipboard around the paste; offer text/html.
         self.clipboard_set(text)?;
@@ -243,7 +243,7 @@ impl Backend for X11Backend {
         std::thread::sleep(std::time::Duration::from_millis(20));
         let ctrl = keymap::flag_to_keysym("Control").unwrap();
         self.press_chord(b'v' as u32, &[ctrl])?;
-        Ok(())
+        Ok(None)
     }
 
     fn simulate_key_press(&mut self, keycode_vk: u32, flags: &[String]) -> Result<()> {

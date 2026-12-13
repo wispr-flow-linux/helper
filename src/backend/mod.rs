@@ -17,6 +17,7 @@ pub mod wl_clipboard;
 pub mod x11;
 
 pub type Result<T> = std::result::Result<T, String>;
+pub type PasteReceipt = Option<std::sync::mpsc::Receiver<()>>;
 
 /// Channel a backend uses to push **helper-initiated** events to fd 3 (e.g.
 /// `AppInfoUpdate` focus events). A single writer thread owns fd 3 and drains
@@ -51,8 +52,8 @@ pub struct RunningApp {
 }
 
 pub trait Backend: Send {
-    /// `PasteText`: set the clipboard to `text` (+ optional `html`) and synthesize Ctrl+V.
-    fn paste_text(&mut self, text: &str, html: Option<&str>) -> Result<()>;
+    /// `PasteText`: return a read receipt when we own the clipboard in-process.
+    fn paste_text(&mut self, text: &str, html: Option<&str>) -> Result<PasteReceipt>;
 
     /// `SimulateKeyPress`: `keycode` is a **Windows VK code** (see keymap.rs); `flags`
     /// are modifier names ("Control"/"Shift"/"Alt"/"Command").
@@ -174,7 +175,7 @@ struct Composed {
 }
 
 impl Backend for Composed {
-    fn paste_text(&mut self, text: &str, html: Option<&str>) -> Result<()> {
+    fn paste_text(&mut self, text: &str, html: Option<&str>) -> Result<PasteReceipt> {
         self.inner.paste_text(text, html)
     }
 

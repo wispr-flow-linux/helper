@@ -63,7 +63,7 @@ impl WaylandBackend {
     /// in-process ext-data-control owner (a single source advertising both MIME
     /// types, like the Windows helper's dual CF_*); falls back to `wl-copy`
     /// (plain text only) if the protocol isn't available.
-    fn clipboard_set_rich(&self, text: &str, html: Option<&str>) -> Result<()> {
+    fn clipboard_set_rich(&self, text: &str, html: Option<&str>) -> Result<super::PasteReceipt> {
         let mut offers: Vec<super::wl_clipboard::Offer> = vec![(
             "text/plain;charset=utf-8".to_string(),
             text.as_bytes().to_vec(),
@@ -72,11 +72,12 @@ impl WaylandBackend {
             offers.push(("text/html".to_string(), h.as_bytes().to_vec()));
         }
         match super::wl_clipboard::set_clipboard(offers) {
-            Ok(()) => Ok(()),
+            Ok(receipt) => Ok(Some(receipt)),
             Err(e) => {
                 if self.has_wl_copy {
                     log::warn!("in-process clipboard unavailable ({e}); falling back to wl-copy (plain text only)");
-                    run_with_stdin("wl-copy", &["--type", "text/plain;charset=utf-8"], text)
+                    run_with_stdin("wl-copy", &["--type", "text/plain;charset=utf-8"], text)?;
+                    Ok(None)
                 } else {
                     Err(format!(
                         "clipboard set failed ({e}) and no wl-copy fallback"
@@ -87,7 +88,7 @@ impl WaylandBackend {
     }
 
     fn clipboard_set(&self, text: &str) -> Result<()> {
-        self.clipboard_set_rich(text, None)
+        self.clipboard_set_rich(text, None).map(drop)
     }
 
     fn clipboard_get(&self) -> Result<String> {
@@ -100,15 +101,20 @@ impl WaylandBackend {
 }
 
 impl Backend for WaylandBackend {
-    fn paste_text(&mut self, text: &str, html: Option<&str>) -> Result<()> {
+    fn paste_text(&mut self, text: &str, html: Option<&str>) -> Result<super::PasteReceipt> {
         // Offer text/plain (+ text/html when supplied), like the Windows helper's
         // dual-format clipboard, then synthesize Ctrl+V.
-        self.clipboard_set_rich(text, html)?;
+        let receipt = self.clipboard_set_rich(text, html)?;
         // Let the new selection owner register before Ctrl+V reads it.
         std::thread::sleep(std::time::Duration::from_millis(30));
         let ctrl = keymap::flag_to_evdev("Control").unwrap();
         let v = keymap::vk_to_evdev(b'V' as u32).ok_or("no evdev for V")?;
-        self.uinput.chord(v, &[ctrl])
+        // Ignore the clipboard manager's initial read before the paste shortcut.
+        if let Some(rx) = &receipt {
+            let _ = rx.try_recv();
+        }
+        self.uinput.chord(v, &[ctrl])?;
+        Ok(receipt)
     }
 
     fn simulate_key_press(&mut self, keycode_vk: u32, flags: &[String]) -> Result<()> {

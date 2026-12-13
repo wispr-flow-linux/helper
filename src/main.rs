@@ -161,13 +161,9 @@ fn handle_request(
         "PasteText" => {
             let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
             let html = payload.get("htmlText").and_then(Value::as_str).filter(|s| !s.is_empty());
-            match be.paste_text(text, html) {
-                Ok(()) => ipc.send(&proto::ack(uuid)),
-                Err(e) => {
-                    log::error!("PasteText failed: {e}");
-                    ipc.send(&proto::error(&format!("PasteText failed: {e}"), uuid));
-                }
-            }
+            let start = Instant::now();
+            let result = be.paste_text(text, html);
+            report_paste(ipc, uuid, payload["pasteId"].as_str(), start, result);
         }
         "SimulateKeyPress" => {
             let keycode = payload.get("keycode").and_then(Value::as_u64).unwrap_or(0) as u32;
@@ -297,5 +293,109 @@ fn handle_request(
             log::debug!("unhandled command '{other}' (uuid={uuid}) — ACK no-op");
             ipc.send(&proto::ack(uuid));
         }
+    }
+}
+
+fn report_paste(
+    ipc: &IpcWriter,
+    uuid: &str,
+    paste_id: Option<&str>,
+    start: Instant,
+    result: backend::Result<backend::PasteReceipt>,
+) {
+    match &result {
+        Ok(_) => ipc.send(&proto::ack(uuid)),
+        Err(e) => {
+            log::error!("PasteText failed: {e}");
+            ipc.send(&proto::error(&format!("PasteText failed: {e}"), uuid));
+        }
+    }
+
+    // Polish waits for a separate event keyed by pasteId, not the request ACK.
+    let mut payload = json!({});
+    if let Some(id) = paste_id {
+        payload["pasteId"] = json!(id);
+    }
+    let event_id = format!("paste-outcome-{uuid}");
+    let ipc = ipc.clone();
+    let mut report = move |success: bool| {
+        payload["success"] = json!(success);
+        payload["timeElapsedMs"] = json!(start.elapsed().as_millis() as u64);
+        ipc.send(&proto::request(
+            "PasteOutcome",
+            json!({ "payload": payload }),
+            &event_id,
+        ));
+    };
+    match result {
+        Err(_) => report(false),
+        Ok(None) => report(true), // External clipboard owners only report dispatch.
+        Ok(Some(rx)) => {
+            // Keep the dispatch loop responsive during the app's ~1.2 s timeout.
+            std::thread::spawn(move || {
+                report(
+                    rx.recv_timeout(std::time::Duration::from_millis(700))
+                        .is_ok(),
+                );
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn paste_ack_precedes_the_correlated_clipboard_outcome() {
+        let (tx, events) = mpsc::channel();
+        let (notify, receipt) = mpsc::sync_channel(1);
+        let ipc = IpcWriter { tx };
+        report_paste(
+            &ipc,
+            "req",
+            Some("paste"),
+            Instant::now(),
+            Ok(Some(receipt)),
+        );
+        assert_eq!(events.try_recv().unwrap(), proto::ack("req"));
+        assert!(events.try_recv().is_err());
+        notify.send(()).unwrap();
+        let event = events.recv_timeout(Duration::from_secs(2)).unwrap();
+        let request = &event["HelperAPIRequest"];
+        assert_ne!(request["uuid"], "req");
+        let payload = &request["PasteOutcome"]["payload"];
+        assert_eq!(payload["pasteId"], "paste");
+        assert_eq!(payload["success"], true);
+        assert!(payload["timeElapsedMs"].is_number());
+    }
+
+    #[test]
+    fn unread_clipboard_times_out_without_blocking_the_ack() {
+        let (tx, events) = mpsc::channel();
+        let (_owner, receipt) = mpsc::sync_channel(1);
+        let ipc = IpcWriter { tx };
+        report_paste(&ipc, "req", None, Instant::now(), Ok(Some(receipt)));
+        assert_eq!(events.try_recv().unwrap(), proto::ack("req"));
+        assert!(events.try_recv().is_err());
+        let event = events.recv_timeout(Duration::from_secs(3)).unwrap();
+        let payload = &event["HelperAPIRequest"]["PasteOutcome"]["payload"];
+        assert_eq!(payload["success"], false);
+    }
+
+    #[test]
+    fn failed_paste_preserves_the_error_and_omits_absent_paste_id() {
+        let (tx, events) = mpsc::channel();
+        let ipc = IpcWriter { tx };
+        report_paste(&ipc, "req", None, Instant::now(), Err("offline".into()));
+        assert_eq!(
+            events.try_recv().unwrap(),
+            proto::error("PasteText failed: offline", "req")
+        );
+        let event = events.try_recv().unwrap();
+        let payload = &event["HelperAPIRequest"]["PasteOutcome"]["payload"];
+        assert_eq!(payload["success"], false);
+        assert!(payload.get("pasteId").is_none());
     }
 }

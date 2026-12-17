@@ -460,22 +460,136 @@ function wisprReportList() {{
     }}
     callDBus("{service}", "{path}", "org.wisprflow.kwinbridge", "ReportList", JSON.stringify(out));
 }}
+// Wispr Flow's status pill asks Electron for skipTaskbar, but Electron does not
+// pass that hint to KWin under native Wayland, so the pill shows up in Alt-Tab,
+// the taskbar and the pager. Hide windows of our class whose title marks them
+// as the status pill (the GNOME extension matches the same titles); every other
+// Wispr Flow window (Hub, Scratchpad, anything new) is left alone. A window
+// whose title stops matching gets its original flags back.
+var WISPR_WM_CLASS = "{WISPR_WM_CLASS}";
+var WISPR_STATUS_TITLE_RE = {STATUS_TITLE_RE};
+var wisprAuxSaved = {{}};
+var wisprWatched = {{}};
+function wisprTitle(w) {{
+    // captionNormal is the title without KWin's " <2>" duplicate suffix.
+    var t = (w.captionNormal !== undefined) ? w.captionNormal : w.caption;
+    return String(t || "");
+}}
+function wisprHideIfStatus(w) {{
+    if (!w || w.resourceClass !== WISPR_WM_CLASS) {{ return; }}
+    var id = String(w.internalId);
+    if (!wisprWatched[id] && w.captionChanged) {{
+        // The title can land after the window is added (Electron sets it
+        // from the page's <title>), so re-check whenever it changes.
+        wisprWatched[id] = true;
+        w.captionChanged.connect(function() {{
+            wisprSafeHide(w);
+            wisprReportList();
+        }});
+    }}
+    var saved = wisprAuxSaved[id];
+    if (!WISPR_STATUS_TITLE_RE.test(wisprTitle(w))) {{
+        if (saved) {{
+            w.skipSwitcher = saved.skipSwitcher;
+            w.skipTaskbar = saved.skipTaskbar;
+            w.skipPager = saved.skipPager;
+            delete wisprAuxSaved[id];
+        }}
+        return;
+    }}
+    if (!saved) {{
+        wisprAuxSaved[id] = {{
+            skipSwitcher: w.skipSwitcher,
+            skipTaskbar: w.skipTaskbar,
+            skipPager: w.skipPager
+        }};
+    }}
+    w.skipSwitcher = true;
+    w.skipTaskbar = true;
+    w.skipPager = true;
+}}
+function wisprSafeHide(w) {{
+    // Never let the pill workaround break the active-window reports below.
+    try {{
+        wisprHideIfStatus(w);
+    }} catch (e) {{
+        console.warn("wispr-flow: hiding the status window failed: " + e);
+    }}
+}}
+function wisprForgetWindow(w) {{
+    if (!w) {{ return; }}
+    var id = String(w.internalId);
+    delete wisprAuxSaved[id];
+    delete wisprWatched[id];
+}}
+function wisprOnWindowAdded(w) {{
+    wisprSafeHide(w);
+    wisprReportList();
+}}
+function wisprOnWindowRemoved(w) {{
+    wisprForgetWindow(w);
+    wisprReportList();
+}}
 workspace.windowActivated.connect(function(w) {{
     wisprReport(w);
     wisprReportList();
 }});
 if (typeof workspace.windowAdded !== "undefined") {{
-    workspace.windowAdded.connect(wisprReportList);
+    workspace.windowAdded.connect(wisprOnWindowAdded);
 }} else if (typeof workspace.clientAdded !== "undefined") {{
-    workspace.clientAdded.connect(wisprReportList);
+    workspace.clientAdded.connect(wisprOnWindowAdded);
 }}
 if (typeof workspace.windowRemoved !== "undefined") {{
-    workspace.windowRemoved.connect(wisprReportList);
+    workspace.windowRemoved.connect(wisprOnWindowRemoved);
 }} else if (typeof workspace.clientRemoved !== "undefined") {{
-    workspace.clientRemoved.connect(wisprReportList);
+    workspace.clientRemoved.connect(wisprOnWindowRemoved);
+}}
+var wisprInitial = wisprWindowList();
+for (var wi = 0; wi < wisprInitial.length; wi++) {{
+    wisprSafeHide(wisprInitial[wi]);
 }}
 wisprReport(workspace.activeWindow || workspace.activeClient);
 wisprReportList();
 "#
     )
+}
+
+/// `resourceClass` KWin reports for Wispr Flow's own windows (on Wayland, the
+/// app id from `wispr-flow.desktop`), as `WISPR_WM_CLASS` in the GNOME extension.
+const WISPR_WM_CLASS: &str = "wispr-flow";
+
+/// Title of the status pill: "Status", or "Status|x,y,w,h" with the
+/// linux-status-shape patch from the app repo. Same literal as
+/// `STATUS_TITLE_RE` in `gnome_extension/extension.js` (a test checks it).
+const STATUS_TITLE_RE: &str = r"/^Status(?:\|(-?\d+),(-?\d+),(\d+),(\d+))?$/";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_hides_only_the_status_window() {
+        let s = kwin_script("org.example.svc", "/active");
+        assert!(s.contains(r#"var WISPR_WM_CLASS = "wispr-flow";"#));
+        assert!(s.contains(&format!("var WISPR_STATUS_TITLE_RE = {STATUS_TITLE_RE};")));
+        assert!(s.contains("w.captionChanged.connect("));
+        assert!(s.contains("workspace.windowAdded.connect(wisprOnWindowAdded)"));
+        assert!(s.contains("workspace.windowRemoved.connect(wisprOnWindowRemoved)"));
+        for flag in ["skipSwitcher", "skipTaskbar", "skipPager"] {
+            assert!(s.contains(&format!("w.{flag} = true;")), "{flag} not set");
+            assert!(
+                s.contains(&format!("w.{flag} = saved.{flag};")),
+                "{flag} not restored"
+            );
+        }
+    }
+
+    #[test]
+    fn status_title_matches_gnome_extension() {
+        let ext = include_str!("gnome_extension/extension.js");
+        assert!(
+            ext.contains(&format!("const STATUS_TITLE_RE = {STATUS_TITLE_RE};")),
+            "STATUS_TITLE_RE drifted from the GNOME extension"
+        );
+    }
 }
